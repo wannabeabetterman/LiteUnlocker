@@ -1,15 +1,5 @@
 ﻿// Hooks.cpp —— FPS 解锁 + FOV 修改 的核心实现
-//
-// 移植自 FufuLauncher.UnlockerIsland/Core/Hooks.cpp
-// 只保留 FPS / FOV 两个功能，删掉了 FreeCam/Paimon/隐藏UI/伤害数字等所有无关逻辑
-//
-// FPS 实现思路（与原仓库当前版本一致）：
-//   1. hk_GetFrameCount 可按配置返回 60/45/30 档位，减少检测弹窗。
-//   2. hk_ChangeFov 中每帧调用 SetFrameCount 把目标帧率设成用户值。
-//
-// 注意：CheckResistInBeyd（秘境检测）在原仓库里第一行就 return false，
-//       实际是禁用的，所以这里不再保留秘境相关分支。
-
+// 7.3 CN/OS — FufuLauncher.UnlockerIsland @ 4955579 (AGPL-3.0)
 #include <Windows.h>
 #include <ctime>
 #include <iostream>
@@ -19,7 +9,8 @@
 #include <algorithm>
 
 #include "MinHook.h"
-#include "Scanner.h"
+#include "Game73.h"
+#include <cmath>
 #include "Config.h"
 #include "Hooks.h"
 
@@ -30,14 +21,12 @@ namespace Hooks {
 
     // ===== 原函数指针类型 =====
     typedef int32_t (WINAPI* tGetFrameCount)();         // 游戏读取当前帧计数
-    typedef int32_t (WINAPI* tSetFrameCount)(int);      // 游戏设置目标帧率
-    typedef int32_t (WINAPI* tChangeFov)(void*, float); // 游戏设置摄像机 FOV
-    typedef int32_t (WINAPI* tSetSyncCount)(bool);      // 关闭垂直同步
+    typedef void (WINAPI* tSetFrameCount)(int);      // 游戏设置目标帧率
+    typedef void (WINAPI* tChangeFov)(void*, float); // 游戏设置摄像机 FOV
+    typedef void (WINAPI* tSetSyncCount)(int32_t);      // 关闭垂直同步
 
     // ===== 队伍界面相关（移除切换动画）=====
-    typedef void (WINAPI* tOpenTeam)();          // 打开队伍（被 hook 的入口）
-    typedef bool (WINAPI* tCheckCanEnter)();      // 检查当前能否进入队伍
-    typedef void (WINAPI* tOpenTeamPage)(bool);   // 直接打开队伍页面（跳过动画）
+    typedef bool (WINAPI* tOpenTeam)(void*, void*);
 
     // ===== UI 对象操作（隐藏 UID 等）=====
     typedef Il2CppString* (WINAPI* tFindString)(const char*);  // 按路径找字符串对象
@@ -46,7 +35,7 @@ namespace Hooks {
 
     // ===== 视觉效果（关雾 / 关角色淡出）=====
     typedef __int64 (*tDisplayFog)(__int64, __int64);               // 显示场景雾效
-    typedef void* (WINAPI* tPlayerPerspective)(void*, float, void*); // 角色透视/淡出
+    typedef void (WINAPI* tPlayerPerspective)(void*, float, void*); // 角色透视/淡出
     typedef bool (WINAPI* tEventCamera)(void*, void*);               // 大招等事件镜头
 
     // 雾效数据缓冲（16字节对齐，防 SSE 指令崩溃）
@@ -67,10 +56,7 @@ namespace Hooks {
     static tChangeFov     o_ChangeFov     = nullptr;
     static tSetSyncCount  o_SetSyncCount  = nullptr;
 
-    // 队伍界面相关：OpenTeam 被 hook（o_ 存原始地址），另两个只扫描拿地址（p_）
     static tOpenTeam       o_OpenTeam      = nullptr;
-    static tCheckCanEnter  p_CheckCanEnter = nullptr;
-    static tOpenTeamPage   p_OpenTeamPage  = nullptr;
 
     // UI 对象操作：只扫描拿地址（隐藏 UID 用，不 hook）
     static tFindString     p_FindString     = nullptr;
@@ -84,6 +70,8 @@ namespace Hooks {
     static SafeFogBuffer       g_FogBuf = { 0 };
 
     // 随身合成台：CraftEntry 被 hook（o_ 存原始地址），CraftPartner 只扫描拿地址（p_）
+    using tCheckCanEnter = bool (WINAPI*)();
+    static tCheckCanEnter p_CheckCanEnter = nullptr;
     static tCraftEntry  o_CraftEntry  = nullptr;
     static tCraftPartner p_CraftPartner = nullptr;
     // 热键请求标志：热键线程置 true，主循环检测到后执行并清零（跨线程转发，避免 UI 跨线程崩溃）
@@ -106,58 +94,6 @@ namespace Hooks {
     // 改变 cfg.fov_value 后，g_CurrentFov 每帧朝它逼近一点，实现丝滑过渡。
     static float g_CurrentFov = 45.0f;
 
-    // 游戏特征码（与原仓库 Patterns.h 同步）
-    // 当前已适配游戏 7.0；游戏更新后可能需要重新逆向
-    static const char* PAT_GetFrameCount = "E8 ? ? ? ? 85 C0 7E 0E E8 ? ? ? ? 0F 57 C0 F3 0F 2A C0 EB 08";
-    static const char* PAT_SetFrameCount = "E8 ? ? ? ? E8 ? ? ? ? 83 F8 1F 0F 9C 05 ? ? ? ? 48 8B 05";
-    static const char* PAT_ChangeFOV     = "40 53 48 83 EC 60 0F 29 74 24 ? 48 8B D9 0F 28 F1 E8 ? ? ? ? 48 85 C0 0F 84 ? ? ? ? E8 ? ? ? ? 48 8B C8";
-    static const char* PAT_SetSyncCount  = "E8 ? ? ? ? E8 ? ? ? ? 89 C6 E8 ? ? ? ? 31 C9 89 F2 49 89 C0 E8 ? ? ? ? 48 89 C6 48 8B 0D ? ? ? ? 80 B9 ? ? ? ? ? 74 47 48 8B 3D ? ? ? ? 48 85 DF 74 4C";
-
-    // 队队界面相关特征码（均为绝对地址，直接指向函数开头，无需 ResolveRelative）
-    // OpenTeam 已适配游戏 7.0（原仓库 558efcd 提交）
-    static const char* PAT_OpenTeam      = "48 83 EC 28 80 3D ? ? ? ? 00 75 ? 48 8B 0D ? ? ? ? 80 B9 C7 00 00 00 00 74 ? B9 0C 00 00 00 E8 ? ? ? ? 84 C0 74";
-    static const char* PAT_CheckCanEnter = "56 48 81 ec 80 00 00 00 80 3d ? ? ? ? 00 0f 84 ? ? ? ? 80 3d ? ? ? ? 00";
-    static const char* PAT_OpenTeamPage  = "56 57 53 48 83 ec 20 89 cb 80 3d ? ? ? ? 00 74 7a 80 3d ? ? ? ? 00 48 8b 05";
-
-    // UI 对象操作特征码（绝对地址）
-    static const char* PAT_FindString     = "56 48 83 ec 20 48 89 ce e8 ? ? ? ? 48 89 f1 89 c2 48 83 c4 20 5e e9 ? ? ? ? cc cc cc cc";
-    static const char* PAT_FindGameObject = "40 53 48 83 EC ? 48 89 4C 24 ? 48 8D 54 24 ? 48 8D 4C 24 ? E8 ? ? ? ? 48 8B 08 48 85 C9 75 ? 48 8D 48 ? E8 ? ? ? ? 48 8B 4C 24 ? 48 8B D8 48 85 C9 74 ? 48 83 7C 24 ? 00 76";
-    // SetActive 在 7.0 不再用特征码（原调用点变了扫不到），改用 offset 直定位（原仓库 f894a71 提交）
-    // 国服/国际服 7.0 的 SetActive offset 相同
-    static const uintptr_t OFFSET_SET_ACTIVE_CN = 0x1452EE0;
-    static const uintptr_t OFFSET_SET_ACTIVE_OS = 0x1451EE0;
-
-    // 版本更新后固定 offset 可能指向别的代码；核对函数开头，失配时禁用隐藏 UID。
-    static bool IsExpectedSetActive(void* address) {
-        if (!address) return false;
-        MEMORY_BASIC_INFORMATION mbi{};
-        if (!VirtualQuery(address, &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT ||
-            (mbi.Protect & PAGE_GUARD) ||
-            !(mbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ |
-                             PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY))) return false;
-        const uintptr_t begin = reinterpret_cast<uintptr_t>(address);
-        const uintptr_t end = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
-        if (begin > end || end - begin < 16) return false;
-        const auto* p = static_cast<const unsigned char*>(address);
-        // 上游 7.x SetActive: 48 89 5C 24 ?? 57 48 83 EC 20 0F B6 FA 48 8B D9
-        return p[0] == 0x48 && p[1] == 0x89 && p[2] == 0x5C && p[3] == 0x24 &&
-               p[5] == 0x57 && p[6] == 0x48 && p[7] == 0x83 && p[8] == 0xEC &&
-               p[9] == 0x20 && p[10] == 0x0F && p[11] == 0xB6 && p[12] == 0xFA &&
-               p[13] == 0x48 && p[14] == 0x8B && p[15] == 0xD9;
-    }
-
-    // 视觉效果特征码
-    // DisplayFog：绝对地址（HOOK_DIR），雾参数处理函数
-    static const char* PAT_DisplayFog       = "0F B6 02 88 01 8B 42 04 89 41 04 F3 0F 10 52 ? F3 0F 10 4A ? F3 0F 10 42 ? 8B 42 08";
-    // PlayerPerspective：相对调用（HOOK_REL），角色透视/淡出
-    static const char* PAT_PlayerPerspective = "E8 ? ? ? ? 48 8B BE ? ? ? ? 80 3D ? ? ? ? ? 0F 85 ? ? ? ? 80 BE ? ? ? ? ? 74 11";
-    // EventCamera：事件镜头入口。开启后跳过原函数，使大招保持普通战斗视角。
-    static const char* PAT_EventCamera = "41 57 41 56 56 57 55 53 48 83 EC 48 48 89 D7 49 89 CE 80 3D ? ? ? ? 00 0F 85 ? ? ? ? 80";
-
-    // 随身合成台特征码（均为绝对地址）
-    // CraftEntry 已适配游戏 7.0（原仓库 558efcd 提交）
-    static const char* PAT_CraftPartner = "41 57 41 56 41 55 41 54 56 57 55 53 48 81 EC ? ? ? ? 4D 89 ? 4C 89 C6 49 89 D4 49 89 CE";
-    static const char* PAT_CraftEntry   = "41 56 56 57 53 48 83 EC 48 49 89 CE 80 3D ? ? ? ? 00 0F 84 ? ? ? ? 80 3D ? ? ? ? 00 48 8B 0D ? ? ? ? 0F 85 ? ? ? ? 48 8B 81 ? ? ? ? 48 85 C0 0F 84";
     // 合成界面 UI 标识（原仓库 GameStrings::SynthesisPage）
     static const char* SYNTHESIS_PAGE = "SynthesisPage";
 
@@ -167,7 +103,7 @@ namespace Hooks {
     // hk_ChangeFov 会把 ChangeFov 当作主循环调用隐藏 UID / 随身合成逻辑；
     // 函数实现在后面，所以这里先做前置声明。
     static void UpdateHideUID();
-    static void DoOpenCraft();
+    static bool DoOpenCraft();
 
     // SEH 保护下调用原函数，防止目标地址无效时整个崩掉
     template <typename Fn, typename... Args>
@@ -206,7 +142,7 @@ namespace Hooks {
     // =========================================================
     // 这个函数游戏每帧都会调用，原作者把它当主循环用。
     // 我们精简后：在这里做"设置目标帧率"和"改写 FOV 值"两件事。
-    int32_t WINAPI hk_ChangeFov(void* __this, float value) {
+    void WINAPI hk_ChangeFov(void* __this, float value) {
         g_GameUpdateInit = true;
         auto& cfg = Config::Get();
 
@@ -214,9 +150,8 @@ namespace Hooks {
         UpdateHideUID();
 
         // 随身合成台（路径A执行端）：检测热键线程设置的标志，在游戏主线程执行打开合成
-        if (g_RequestCraft.load()) {
-            g_RequestCraft.store(false);
-            if (cfg.enable_redirect_craft_override) {
+        if (g_RequestCraft.exchange(false)) {
+            if (cfg.enable_redirect_craft_override && SafeInvoke(p_CheckCanEnter)) {
                 DoOpenCraft();
             }
         }
@@ -224,7 +159,7 @@ namespace Hooks {
         // --- FPS 解锁 ---
         // 关闭垂直同步（否则显示器刷新率会卡住帧率上限）
         if (cfg.enable_vsync_override) {
-            if (o_SetSyncCount) SafeInvoke(o_SetSyncCount, false);
+            if (o_SetSyncCount) SafeInvoke(o_SetSyncCount, 0);
         }
 
         // 把游戏的目标帧率设成用户期望值（如 120/144/240）
@@ -256,28 +191,49 @@ namespace Hooks {
         }
 
         // 调用原始函数，传入（可能已被改写的）value
-        return o_ChangeFov ? SafeInvoke(o_ChangeFov, __this, value) : 0;
+        SafeInvoke(o_ChangeFov, __this, value);
     }
 
     // =========================================================
     //  移除队伍切换动画 Hook：OpenTeam
     // =========================================================
     // 游戏打开队伍界面时本会播放一段"角色展示"过渡动画。
-    // 开启后直接调用 OpenTeamPage 跳过动画，立即显示队伍页面。
-    void WINAPI hk_OpenTeam() {
-        if (Config::Get().enable_remove_team_anim) {
-            if (p_CheckCanEnter && p_OpenTeamPage) {
-                bool canEnter = false;
-                SafeInvoke([&] { canEnter = p_CheckCanEnter(); });
-                if (canEnter) {
-                    // false = 不播放动画
-                    SafeInvoke([&] { p_OpenTeamPage(false); });
-                    return;
+    bool WINAPI hk_OpenTeam(void* iterator, void* method)
+    {
+        using namespace Game73::Team;
+        auto orig = o_OpenTeam;
+        if (!orig) return false;
+        // The native completion path discards the request unless the in-level page
+        // is ready. A Paimon menu transition can take several coroutine resumes.
+        // Keep the native wait until that transition finishes, then skip the rest.
+        float* duration = nullptr;
+        float saved = 0;
+        __try
+        {
+            if (iterator && Config::Get().enable_remove_team_anim)
+            {
+                auto* owner = *reinterpret_cast<uint8_t**>(static_cast<uint8_t*>(iterator) + IteratorOwner);
+                const int state = *reinterpret_cast<int*>(static_cast<uint8_t*>(iterator) + IteratorState);
+                if (owner && state == 1 &&
+                    *reinterpret_cast<int*>(owner + PageTransition.Get()) == 0 &&
+                    *reinterpret_cast<int*>(owner + PageState.Get()) == PageReady)
+                {
+                    auto* field = reinterpret_cast<float*>(owner + LoadingDuration.Get());
+                    const float elapsed = *reinterpret_cast<float*>(owner + LoadingElapsed.Get());
+                    if (std::isfinite(*field) && *field >= 0 && std::isfinite(elapsed) && elapsed >= 0)
+                    {
+                        saved = *field;
+                        duration = field;
+                        *duration = 0;
+                    }
                 }
             }
         }
-        // 功能关闭或无法跳过时，走原始流程
-        if (o_OpenTeam) SafeInvoke(o_OpenTeam);
+        __except (EXCEPTION_EXECUTE_HANDLER) { duration = nullptr; }
+        bool result = false;
+        __try { result = orig(iterator, method); }
+        __finally { if (duration) *duration = saved; }
+        return result;
     }
 
     // =========================================================
@@ -331,11 +287,11 @@ namespace Hooks {
     // =========================================================
     // 角色透视函数的第二个参数(a2)控制透明度(0~1)。
     // 开启后强制设为 1.0（完全不透明），消除摄像机贴脸时角色变半透明的效果。
-    void* WINAPI hk_PlayerPerspective(void* a1, float a2, void* a3) {
+    void WINAPI hk_PlayerPerspective(void* a1, float a2, void* a3) {
         if (Config::Get().disable_character_fade) {
             a2 = 1.0f;
         }
-        return o_PlayerPerspective ? SafeInvoke(o_PlayerPerspective, a1, a2, a3) : nullptr;
+        SafeInvoke(o_PlayerPerspective, a1, a2, a3);
     }
 
     // =========================================================
@@ -353,21 +309,16 @@ namespace Hooks {
     // =========================================================
     // 核心动作：找到"合成页面"UI标识，调用 CraftPartner 直接打开合成界面。
     // 路径A（热键）和路径B（拦截合成台）共用此逻辑。
-    static void DoOpenCraft() {
-        if (!p_FindString || !p_CraftPartner) return;
-        SafeInvoke([&] {
-            Il2CppString* str = p_FindString(SYNTHESIS_PAGE);
-            if (str) p_CraftPartner(str, nullptr, nullptr, nullptr, nullptr);
-        });
+    static bool DoOpenCraft() {
+        if (!p_FindString || !p_CraftPartner) return false;
+        auto page = SafeInvoke(p_FindString, SYNTHESIS_PAGE);
+        return page && SafeInvoke(p_CraftPartner, page, nullptr, nullptr, nullptr, nullptr);
     }
 
-    // 路径B：拦截游戏原本的"打开合成台"动作，绕过位置检查直接打开界面
-    void WINAPI hk_CraftEntry(void* _this) {
-        if (Config::Get().enable_redirect_craft_override) {
-            DoOpenCraft();
-            return;   // 不调用原始 CraftEntry，绕过"必须站在合成台前"的检查
-        }
-        if (o_CraftEntry) SafeInvoke(o_CraftEntry, _this);
+    // 打开失败时保留游戏原本的合成台交互。
+    void WINAPI hk_CraftEntry(void* self) {
+        if (Config::Get().enable_redirect_craft_override && DoOpenCraft()) return;
+        SafeInvoke(o_CraftEntry, self);
     }
 
     // 路径A：热键线程调用此函数设置标志（不直接执行，避免跨线程 UI 操作崩溃）
@@ -378,188 +329,42 @@ namespace Hooks {
     // =========================================================
     bool Init() {
         std::cout << "[Unlocker] 开始初始化 Hooks...\n";
-
+        if (!Game73::SelectImage()) {
+            std::cout << "[Unlocker] Unsupported client, expected 7.3 CN/OS\n";
+            return false;
+        }
         if (MH_Initialize() != MH_OK) {
             std::cout << "[Unlocker] [ERR] MH_Initialize 失败\n";
             return false;
         }
 
-        bool getFrameHookCreated = false;
-        bool changeFovHookCreated = false;
-        bool openTeamHookCreated = false;
-        bool displayFogHookCreated = false;
-        bool playerPerspectiveHookCreated = false;
-        bool eventCameraHookCreated = false;
+        auto install = [](const Game73::Site& site, auto hook, auto& original) {
+            auto target = site.Resolve();
+            return target && MH_CreateHook(target, reinterpret_cast<void*>(hook),
+                reinterpret_cast<void**>(&original)) == MH_OK;
+        };
 
-        // --- 1. GetFrameCount（相对调用 E8，需解析相对地址）---
-        void* scanGet = Scanner::ScanMainMod(PAT_GetFrameCount);
-        if (scanGet) {
-            void* target = Scanner::ResolveRelative(scanGet, 1, 5);
-            if (target) {
-                MH_STATUS status = MH_CreateHook(
-                    target, &hk_GetFrameCount, reinterpret_cast<void**>(&o_GetFrameCount));
-                getFrameHookCreated = status == MH_OK;
-                std::cout << (getFrameHookCreated ? "[Unlocker] [OK] " : "[Unlocker] [ERR] ")
-                          << "GetFrameCount hook: " << MH_StatusToString(status) << "\n";
-            } else {
-                std::cout << "[Unlocker] [WARN] GetFrameCount 特征码解析失败\n";
-            }
-        } else {
-            std::cout << "[Unlocker] [WARN] 未找到 GetFrameCount 特征码\n";
-        }
+        o_SetFrameCount = reinterpret_cast<tSetFrameCount>(Game73::SetFrameCount.Resolve());
+        o_SetSyncCount = reinterpret_cast<tSetSyncCount>(Game73::SetSyncCount.Resolve());
+        p_FindString = reinterpret_cast<tFindString>(Game73::StringNew.Resolve());
+        p_FindGameObject = reinterpret_cast<tFindGameObject>(Game73::FindGameObject.Resolve());
+        p_SetActive = reinterpret_cast<tSetActive>(Game73::SetActive.Resolve());
 
-        // --- 2. SetFrameCount（只扫描拿地址，不 hook）---
-        void* scanSet = Scanner::ScanMainMod(PAT_SetFrameCount);
-        if (scanSet) {
-            void* target = Scanner::ResolveRelative(scanSet, 1, 5);
-            if (target) {
-                o_SetFrameCount = reinterpret_cast<tSetFrameCount>(target);
-                std::cout << "[Unlocker] [OK] SetFrameCount resolved\n";
-            }
-        } else {
-            std::cout << "[Unlocker] [WARN] 未找到 SetFrameCount 特征码\n";
+        const bool changeFovHookCreated = install(Game73::ChangeFOV, hk_ChangeFov, o_ChangeFov);
+        if (!changeFovHookCreated) {
+            MH_Uninitialize();
+            return false;
         }
-
-        // --- 3. ChangeFOV（直接绝对地址 hook）---
-        void* scanFov = Scanner::ScanMainMod(PAT_ChangeFOV);
-        if (scanFov) {
-            MH_STATUS status = MH_CreateHook(
-                scanFov, &hk_ChangeFov, reinterpret_cast<void**>(&o_ChangeFov));
-            changeFovHookCreated = status == MH_OK;
-            std::cout << (changeFovHookCreated ? "[Unlocker] [OK] " : "[Unlocker] [ERR] ")
-                      << "ChangeFOV hook: " << MH_StatusToString(status) << "\n";
-        } else {
-            std::cout << "[Unlocker] [WARN] 未找到 ChangeFOV 特征码\n";
-        }
-
-        // --- 4. SetSyncCount（关闭垂直同步，只扫描拿地址）---
-        void* scanSync = Scanner::ScanMainMod(PAT_SetSyncCount);
-        if (scanSync) {
-            void* target = Scanner::ResolveRelative(scanSync, 1, 5);
-            if (target) {
-                o_SetSyncCount = reinterpret_cast<tSetSyncCount>(target);
-                std::cout << "[Unlocker] [OK] SetSyncCount resolved\n";
-            }
-        }
-
-        // --- 5. OpenTeam（移除队伍切换动画）---
-        // 辅助函数：CheckCanEnter、OpenTeamPage（只扫描拿地址，不 hook）
-        void* scanCheck = Scanner::ScanMainMod(PAT_CheckCanEnter);
-        if (scanCheck) {
-            p_CheckCanEnter = reinterpret_cast<tCheckCanEnter>(scanCheck);
-            std::cout << "[Unlocker] [OK] CheckCanEnter resolved\n";
-        }
-        void* scanPage = Scanner::ScanMainMod(PAT_OpenTeamPage);
-        if (scanPage) {
-            p_OpenTeamPage = reinterpret_cast<tOpenTeamPage>(scanPage);
-            std::cout << "[Unlocker] [OK] OpenTeamPage resolved\n";
-        }
-        // 入口函数 OpenTeam（绝对地址 hook）
-        void* scanTeam = Scanner::ScanMainMod(PAT_OpenTeam);
-        if (scanTeam) {
-            MH_STATUS status = MH_CreateHook(
-                scanTeam, &hk_OpenTeam, reinterpret_cast<void**>(&o_OpenTeam));
-            openTeamHookCreated = status == MH_OK;
-            std::cout << (openTeamHookCreated ? "[Unlocker] [OK] " : "[Unlocker] [ERR] ")
-                      << "OpenTeam hook: " << MH_StatusToString(status) << "\n";
-        } else {
-            std::cout << "[Unlocker] [WARN] 未找到 OpenTeam 特征码\n";
-        }
-
-        // --- 6. UI 对象操作（隐藏 UID 用，绝对地址，只扫描不 hook）---
-        void* scanFindStr = Scanner::ScanMainMod(PAT_FindString);
-        if (scanFindStr) {
-            p_FindString = reinterpret_cast<tFindString>(scanFindStr);
-            std::cout << "[Unlocker] [OK] FindString resolved\n";
-        }
-        void* scanFindObj = Scanner::ScanMainMod(PAT_FindGameObject);
-        if (scanFindObj) {
-            p_FindGameObject = reinterpret_cast<tFindGameObject>(scanFindObj);
-            std::cout << "[Unlocker] [OK] FindGameObject resolved\n";
-        }
-        // SetActive 在 7.0 改用 offset 直定位（原特征码调用点已变，扫不到）
-        // 按主模块 exe 名判断国服/国际服（原仓库同样逻辑）
-        {
-            char szFileName[MAX_PATH];
-            GetModuleFileNameA(NULL, szFileName, MAX_PATH);
-            std::string exePath(szFileName);
-            std::transform(exePath.begin(), exePath.end(), exePath.begin(), ::tolower);
-            bool isOS = (exePath.find("genshinimpact.exe") != std::string::npos);
-            uintptr_t offset = isOS ? OFFSET_SET_ACTIVE_OS : OFFSET_SET_ACTIVE_CN;
-
-            uintptr_t base = (uintptr_t)GetModuleHandle(NULL);
-            if (base && offset && IsExpectedSetActive(reinterpret_cast<void*>(base + offset))) {
-                p_SetActive = reinterpret_cast<tSetActive>(base + offset);
-                std::cout << "[Unlocker] [OK] SetActive resolved via offset 0x"
-                          << std::hex << offset << std::dec
-                          << (isOS ? " (OS)" : " (CN)") << "\n";
-            } else {
-                std::cout << "[Unlocker] [WARN] SetActive offset 与当前游戏版本不匹配，隐藏 UID 已停用\n";
-            }
-        }
-
-        // --- 7. DisplayFog（关闭场景雾效，绝对地址 hook）---
-        void* scanFog = Scanner::ScanMainMod(PAT_DisplayFog);
-        if (scanFog) {
-            MH_STATUS status = MH_CreateHook(
-                scanFog, &hk_DisplayFog, reinterpret_cast<void**>(&o_DisplayFog));
-            displayFogHookCreated = status == MH_OK;
-            std::cout << (displayFogHookCreated ? "[Unlocker] [OK] " : "[Unlocker] [ERR] ")
-                      << "DisplayFog hook: " << MH_StatusToString(status) << "\n";
-        } else {
-            std::cout << "[Unlocker] [WARN] 未找到 DisplayFog 特征码\n";
-        }
-
-        // --- 8. PlayerPerspective（关闭角色淡出，E8 相对调用型）---
-        void* scanPersp = Scanner::ScanMainMod(PAT_PlayerPerspective);
-        if (scanPersp) {
-            void* target = Scanner::ResolveRelative(scanPersp, 1, 5);
-            if (target) {
-                MH_STATUS status = MH_CreateHook(
-                    target, &hk_PlayerPerspective, reinterpret_cast<void**>(&o_PlayerPerspective));
-                playerPerspectiveHookCreated = status == MH_OK;
-                std::cout << (playerPerspectiveHookCreated ? "[Unlocker] [OK] " : "[Unlocker] [ERR] ")
-                          << "PlayerPerspective hook: " << MH_StatusToString(status) << "\n";
-            } else {
-                std::cout << "[Unlocker] [WARN] PlayerPerspective 相对地址解析失败\n";
-            }
-        } else {
-            std::cout << "[Unlocker] [WARN] 未找到 PlayerPerspective 特征码\n";
-        }
-
-        // --- 9. EventCamera（关闭大招等事件镜头，绝对地址 hook）---
-        void* scanEventCamera = Scanner::ScanMainMod(PAT_EventCamera);
-        if (scanEventCamera) {
-            MH_STATUS status = MH_CreateHook(
-                scanEventCamera, &hk_EventCamera, reinterpret_cast<void**>(&o_EventCamera));
-            eventCameraHookCreated = status == MH_OK;
-            std::cout << (eventCameraHookCreated ? "[Unlocker] [OK] " : "[Unlocker] [ERR] ")
-                      << "EventCamera hook: " << MH_StatusToString(status) << "\n";
-        } else {
-            std::cout << "[Unlocker] [WARN] 未找到 EventCamera 特征码，关闭大招特写镜头不可用\n";
-        }
-
-        // --- 10. CraftPartner（随身合成台，绝对地址，只扫描拿地址）---
-        void* scanCraftPartner = Scanner::ScanMainMod(PAT_CraftPartner);
-        if (scanCraftPartner) {
-            p_CraftPartner = reinterpret_cast<tCraftPartner>(scanCraftPartner);
-            std::cout << "[Unlocker] [OK] CraftPartner resolved\n";
-        } else {
-            std::cout << "[Unlocker] [WARN] 未找到 CraftPartner 特征码\n";
-        }
-
-        // --- 11. CraftEntry（随身合成台，绝对地址 hook）---
-        bool craftEntryHookCreated = false;
-        void* scanCraftEntry = Scanner::ScanMainMod(PAT_CraftEntry);
-        if (scanCraftEntry) {
-            MH_STATUS status = MH_CreateHook(scanCraftEntry, &hk_CraftEntry, reinterpret_cast<void**>(&o_CraftEntry));
-            craftEntryHookCreated = status == MH_OK;
-            std::cout << (craftEntryHookCreated ? "[Unlocker] [OK] " : "[Unlocker] [ERR] ")
-                      << "CraftEntry hook: " << MH_StatusToString(status) << "\n";
-        } else {
-            std::cout << "[Unlocker] [WARN] 未找到 CraftEntry 特征码\n";
-        }
-
+        p_CheckCanEnter = reinterpret_cast<tCheckCanEnter>(Game73::CheckCanEnter.Resolve());
+        p_CraftPartner = reinterpret_cast<tCraftPartner>(Game73::CraftPartner.Resolve());
+        const bool craftEntryHookCreated = p_FindString && p_CraftPartner &&
+            install(Game73::CraftEntry, hk_CraftEntry, o_CraftEntry);
+        const bool timers = Game73::TeamTimers.Resolve() != nullptr;
+        const bool ready = Game73::TeamReady.Resolve() != nullptr;
+        const bool openTeamHookCreated = timers && ready && install(Game73::OpenTeam, hk_OpenTeam, o_OpenTeam);
+        const bool displayFogHookCreated = install(Game73::DisplayFog, hk_DisplayFog, o_DisplayFog);
+        const bool playerPerspectiveHookCreated = install(Game73::PlayerPerspective, hk_PlayerPerspective, o_PlayerPerspective);
+        const bool eventCameraHookCreated = install(Game73::EventCamera, hk_EventCamera, o_EventCamera);
         // 一次性启用所有已创建的 hook
         MH_STATUS enableStatus = MH_EnableHook(MH_ALL_HOOKS);
         bool hooksEnabled = enableStatus == MH_OK;
@@ -568,23 +373,24 @@ namespace Hooks {
 
         // 收集诊断结果：Hook 项必须同时创建成功且整体启用成功。
         g_Diagnostics.clear();
-        RecordDiag("GetFrameCount",    "FPS解锁/反检测",  getFrameHookCreated && hooksEnabled, "相对调用(E8)");
-        RecordDiag("SetFrameCount",    "FPS解锁",         o_SetFrameCount != nullptr, "相对调用(E8)");
-        RecordDiag("ChangeFOV",        "FOV修改",         changeFovHookCreated && hooksEnabled, "绝对地址");
-        RecordDiag("SetSyncCount",     "FPS解锁(关VSync)", o_SetSyncCount != nullptr,  "相对调用(E8)");
-        RecordDiag("OpenTeam",         "移除队伍动画",     openTeamHookCreated && hooksEnabled, "绝对地址");
-        RecordDiag("CheckCanEnter",    "移除队伍动画",     p_CheckCanEnter != nullptr, "绝对地址");
-        RecordDiag("OpenTeamPage",     "移除队伍动画",     p_OpenTeamPage != nullptr,  "绝对地址");
-        RecordDiag("FindString",       "隐藏UID",         p_FindString != nullptr,    "绝对地址(引擎函数)");
-        RecordDiag("FindGameObject",   "隐藏UID",         p_FindGameObject != nullptr,"绝对地址(引擎函数)");
-        RecordDiag("SetActive",        "隐藏UID",         p_SetActive != nullptr,     "已验证固定offset(引擎函数)");
-        RecordDiag("DisplayFog",       "关闭场景雾效",     displayFogHookCreated && hooksEnabled, "绝对地址");
-        RecordDiag("PlayerPerspective","关闭角色半透明",   playerPerspectiveHookCreated && hooksEnabled, "相对调用(E8)");
-        RecordDiag("EventCamera",     "关闭大招特写镜头", eventCameraHookCreated && hooksEnabled, "绝对地址");
-        RecordDiag("CraftPartner",     "随身合成台",       p_CraftPartner != nullptr,    "绝对地址");
-        RecordDiag("CraftEntry",       "随身合成台",       craftEntryHookCreated && hooksEnabled, "绝对地址");
-
-        return true;
+        RecordDiag("GetFrameCount", "帧率回读", false, "7.3 未适配");
+        RecordDiag("SetFrameCount",    "FPS解锁",         o_SetFrameCount != nullptr, "7.3 RVA");
+        RecordDiag("ChangeFOV",        "FOV修改",         changeFovHookCreated && hooksEnabled, "7.3 RVA");
+        RecordDiag("SetSyncCount",     "FPS解锁(关VSync)", o_SetSyncCount != nullptr,  "7.3 RVA");
+        RecordDiag("OpenTeam",         "移除队伍动画",     openTeamHookCreated && hooksEnabled, "7.3 RVA");
+        RecordDiag("TeamTimers", "移除队伍动画", timers, "7.3 RVA");
+        RecordDiag("TeamReady", "移除队伍动画", ready, "7.3 RVA");
+        RecordDiag("FindString",       "隐藏UID",         p_FindString != nullptr,    "7.3 RVA");
+        RecordDiag("FindGameObject",   "隐藏UID",         p_FindGameObject != nullptr,"7.3 RVA");
+        RecordDiag("SetActive",        "隐藏UID",         p_SetActive != nullptr,     "7.3 RVA");
+        RecordDiag("DisplayFog",       "关闭场景雾效",     displayFogHookCreated && hooksEnabled, "7.3 RVA");
+        RecordDiag("PlayerPerspective","关闭角色半透明",   playerPerspectiveHookCreated && hooksEnabled, "7.3 RVA");
+        RecordDiag("EventCamera",     "关闭大招特写镜头", eventCameraHookCreated && hooksEnabled, "7.3 RVA");
+        RecordDiag("CheckCanEnter", "合成台热键", p_CheckCanEnter != nullptr, "7.3 RVA");
+        RecordDiag("CraftPartner", "随身合成台", p_FindString && p_CraftPartner, "7.3 RVA");
+        RecordDiag("CraftEntry", "随身合成台", craftEntryHookCreated && hooksEnabled, "7.3 RVA");
+        if (!hooksEnabled) MH_Uninitialize();
+        return hooksEnabled;
     }
 
     void Uninit() {

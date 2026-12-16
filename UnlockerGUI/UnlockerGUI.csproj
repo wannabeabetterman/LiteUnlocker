@@ -8,9 +8,9 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <RootNamespace>UnlockerGUI</RootNamespace>
     <AssemblyName>UnlockerGUI</AssemblyName>
-    <Version>1.4.0</Version>
-    <AssemblyVersion>1.4.0.0</AssemblyVersion>
-    <FileVersion>1.4.0.0</FileVersion>
+    <Version>1.5.0</Version>
+    <AssemblyVersion>1.5.0.0</AssemblyVersion>
+    <FileVersion>1.5.0.0</FileVersion>
 
     <!-- 发布：单文件 exe，不依赖系统装 .NET 运行时（自包含）-->
     <PublishSingleFile>true</PublishSingleFile>

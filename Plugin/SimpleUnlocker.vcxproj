@@ -57,6 +57,7 @@
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClInclude Include="Config.h" />
+    <ClInclude Include="Game73.h" />
     <ClInclude Include="Scanner.h" />
     <ClInclude Include="MinHook\MinHook.h" />
     <ClInclude Include="Hooks.h" />
